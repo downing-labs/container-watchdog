@@ -11,6 +11,7 @@
 # NOTIFY_WEBHOOK=        Discord webhook URL; used for HARD DOWN (and updates, see below). Leave empty for none.
 #                        Easiest to set with:  install.sh --set-webhook URL
 # UPDATE_WEBHOOK=        where "container was UPDATED" messages go. Empty = use NOTIFY_WEBHOOK.
+# UPDATE_TZ=             time zone for update_at, e.g. America/Denver. Empty = this host's clock.
 # LOG_MAX_KB=1024        watchdog.log rotates at this size...
 # LOG_KEEP=3             ...keeping this many old copies (watchdog.log.1 .. .3)
 #
@@ -32,6 +33,8 @@
 #                                    recreate. If the pull fails (no internet, registry down) it
 #                                    is logged and the restart carries on with the local image.
 #
+#            update_at=HH:MM         pull + up -d once a day at this time (24h), e.g. just before your
+#                                    updater runs. Silent unless the image changed. compose-up/recreate.
 # docker-proxy is on by default on hosts that have it (the installer enables this line):
 #docker-proxy   running   compose-up   dir=/opt/containers/docker-proxy   pull=yes
 #

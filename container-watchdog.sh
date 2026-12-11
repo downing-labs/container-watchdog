@@ -18,7 +18,7 @@
 # config problems are logged too. The webhook fires only for HARD DOWN, and when a
 # recovery brought the container back on a different image (it was updated).
 
-VERSION="1.3.0"
+VERSION="1.4.0"
 export LC_ALL=C
 
 DIR="${CW_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
@@ -32,7 +32,8 @@ MODE=daemon
 START_TS=$(date +%s)
 FLOOR_TS=$START_TS                      # a down-clock never starts earlier than this
 
-declare -A C_CHECKS C_ACTION C_DIR C_SERVICE C_ENV C_GRACE C_PULL
+declare -A C_CHECKS C_ACTION C_DIR C_SERVICE C_ENV C_GRACE C_PULL C_UPDATE_AT
+declare -A UPDATED_ON
 declare -A DOWN_SINCE ERR_SINCE GAVE_UP ATTEMPTS
 NAMES=()
 CONFIG_ERR=""
@@ -70,19 +71,20 @@ set_defaults() {
   RESTART_WINDOW=3600
   NOTIFY_WEBHOOK=""
   UPDATE_WEBHOOK=""
+  UPDATE_TZ=""
   LOG_MAX_KB=1024
   LOG_KEEP=3
 }
 
 load_config() {
   set_defaults
-  NAMES=(); C_CHECKS=(); C_ACTION=(); C_DIR=(); C_SERVICE=(); C_ENV=(); C_GRACE=(); C_PULL=()
+  NAMES=(); C_CHECKS=(); C_ACTION=(); C_DIR=(); C_SERVICE=(); C_ENV=(); C_GRACE=(); C_PULL=(); C_UPDATE_AT=()
   CONFIG_ERR=""
   if [ ! -r "$CONF" ]; then CONFIG_ERR="cannot read $CONF"; return; fi
 
   local line lineno=0 key val name checks action rest opt k v ok c
   local -a _cs _opts
-  local dir svc envf grace pull
+  local dir svc envf grace pull upat
   while IFS= read -r line || [ -n "$line" ]; do
     lineno=$((lineno + 1))
     line="${line%$'\r'}"
@@ -101,6 +103,7 @@ load_config() {
           else CONFIG_ERR+="line $lineno: $key must be a positive integer; "; fi ;;
         NOTIFY_WEBHOOK) NOTIFY_WEBHOOK=$val ;;
         UPDATE_WEBHOOK) UPDATE_WEBHOOK=$val ;;
+        UPDATE_TZ) UPDATE_TZ=$val ;;
         *) CONFIG_ERR+="line $lineno: unknown setting $key; " ;;
       esac
       continue
@@ -116,12 +119,12 @@ load_config() {
     case $action in start|compose-up|recreate) ;; *) ok=0 ;; esac
     if [ $ok -eq 0 ]; then CONFIG_ERR+="line $lineno: $name: checks must be running,ports and action start|compose-up|recreate; "; continue; fi
 
-    dir=""; svc=""; envf=""; grace=""; pull="no"
+    dir=""; svc=""; envf=""; grace=""; pull="no"; upat=""
     read -ra _opts <<<"$rest"
     for opt in "${_opts[@]}"; do
       k=${opt%%=*}; v=${opt#*=}
       case $k in
-        dir) dir=$v ;; service) svc=$v ;; env) envf=$v ;; grace) grace=$v ;; pull) pull=$v ;;
+        dir) dir=$v ;; service) svc=$v ;; env) envf=$v ;; grace) grace=$v ;; pull) pull=$v ;; update_at) upat=$v ;;
         *) CONFIG_ERR+="line $lineno: $name: unknown option $k; "; ok=0 ;;
       esac
     done
@@ -131,6 +134,8 @@ load_config() {
       *) CONFIG_ERR+="line $lineno: $name: pull must be yes or no; "; ok=0 ;;
     esac
     if [ "$pull" = yes ] && [ "$action" = start ]; then CONFIG_ERR+="line $lineno: $name: pull=yes needs action compose-up or recreate (a plain start can only revive the old image); "; ok=0; fi
+    if [ -n "$upat" ] && ! [[ $upat =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then CONFIG_ERR+="line $lineno: $name: update_at must be HH:MM (24h); "; ok=0; fi
+    if [ -n "$upat" ] && [ "$action" = start ]; then CONFIG_ERR+="line $lineno: $name: update_at needs action compose-up or recreate; "; ok=0; fi
     if [ "$action" != start ] && [ -z "$dir" ]; then CONFIG_ERR+="line $lineno: $name: action $action needs dir=/path/to/compose/folder; "; ok=0; fi
     if [[ ,$checks, == *,ports,* ]] && [ "$action" != recreate ]; then CONFIG_ERR+="line $lineno: $name: the ports check needs action recreate; "; ok=0; fi
     if [ -n "${C_ACTION[$name]:-}" ]; then CONFIG_ERR+="line $lineno: $name listed twice; "; ok=0; fi
@@ -138,8 +143,13 @@ load_config() {
 
     NAMES+=("$name")
     C_CHECKS[$name]=$checks; C_ACTION[$name]=$action; C_DIR[$name]=$dir
-    C_SERVICE[$name]=$svc; C_ENV[$name]=$envf; C_GRACE[$name]=$grace; C_PULL[$name]=$pull
+    C_SERVICE[$name]=$svc; C_ENV[$name]=$envf; C_GRACE[$name]=$grace; C_PULL[$name]=$pull; C_UPDATE_AT[$name]=$upat
   done < "$CONF"
+  # a mistyped zone would silently mean UTC, so switch scheduled updates off instead
+  if [ -n "$UPDATE_TZ" ] && [ ! -f "/usr/share/zoneinfo/$UPDATE_TZ" ]; then
+    CONFIG_ERR+="UPDATE_TZ: unknown time zone $UPDATE_TZ, scheduled updates are off; "
+    C_UPDATE_AT=()
+  fi
 }
 
 # ---------------------------------------------------------------- docker polling
@@ -276,12 +286,13 @@ notify() {   # notify MESSAGE [URL] ; rc 0 sent (or no webhook), 1 failed
   return 1
 }
 
-notify_updated() {   # notify_updated NAME  (goes to UPDATE_WEBHOOK, else NOTIFY_WEBHOOK)
+notify_updated() {   # notify_updated NAME [scheduled]  (goes to UPDATE_WEBHOOK, else NOTIFY_WEBHOOK)
   local msg="[container-watchdog] $HOSTLABEL: $1 was UPDATED and is running again."
-  if [ "$1" = docker-proxy ]; then
+  if [ "$1" = docker-proxy ] && [ "${2:-}" != scheduled ]; then
     msg+=$'\n'"Dockhand's run on this host was cut off. Run a manual update for anything else pending, or wait for tonight's run."
   fi
-  log INFO "$1: came back on a different image (updated)"
+  if [ "${2:-}" = scheduled ]; then log INFO "$1: updated by the scheduled update"
+  else log INFO "$1: came back on a different image (updated)"; fi
   notify "$msg" "${UPDATE_WEBHOOK:-$NOTIFY_WEBHOOK}"
 }
 
@@ -386,6 +397,42 @@ check_one() {
   act_on "$n" "$reason" $((now - DOWN_SINCE[$n])) "$missing"
 }
 
+# ---------------------------------------------------------------- scheduled update
+update_due() {   # true during the 5 minutes starting at update_at, once per day
+  local n=$1 at=${C_UPDATE_AT[$1]:-} day hm diff
+  [ -n "$at" ] || return 1
+  if [ -n "$UPDATE_TZ" ]; then read -r day hm <<<"$(TZ=$UPDATE_TZ date '+%F %H:%M')"
+  else read -r day hm <<<"$(date '+%F %H:%M')"; fi
+  diff=$(( (10#${hm%:*} * 60 + 10#${hm#*:} - 10#${at%:*} * 60 - 10#${at#*:} + 1440) % 1440 ))
+  [ "$diff" -lt 5 ] && [ "${UPDATED_ON[$n]:-}" != "$day" ] || return 1
+  UPDATED_ON[$n]=$day
+}
+
+scheduled_update() {   # pull + up -d through the local socket; silent when nothing changed
+  local n=$1 old new out
+  local -a cmd
+  update_due "$n" || return 0
+  poll "$n" && [ "$S_STATUS" = running ] || return 0     # a stopped container is check_one's job
+  if [ ! -d "${C_DIR[$n]}" ]; then log ERROR "$n: scheduled update: compose folder not found: ${C_DIR[$n]}"; return; fi
+  find_compose
+  old=$(container_image "$n")
+  compose_base "$n"; cmd=("${COMPOSE_CMD[@]}" pull)
+  [ -n "${C_SERVICE[$n]}" ] && cmd+=("${C_SERVICE[$n]}")
+  if ! out=$(cd "${C_DIR[$n]}" && timeout 180 "${cmd[@]}" 2>&1); then
+    out=${out//$'\n'/ | }
+    log WARN "$n: scheduled update: pull FAILED, container left as it is: ${out:0:240}"
+    return
+  fi
+  compose_base "$n"; cmd=("${COMPOSE_CMD[@]}" up -d)
+  [ -n "${C_SERVICE[$n]}" ] && cmd+=("${C_SERVICE[$n]}")
+  if ! out=$(cd "${C_DIR[$n]}" && timeout 180 "${cmd[@]}" 2>&1) || ! verify_up "$n"; then
+    log ERROR "$n: scheduled update FAILED: ${out//$'\n'/ }"
+    return
+  fi
+  new=$(container_image "$n")
+  if [ -n "$old" ] && [ -n "$new" ] && [ "$old" != "$new" ]; then notify_updated "$n" scheduled; fi
+}
+
 # ---------------------------------------------------------------- daemon
 daemon_loop() {
   exec 9>"$LOCK"
@@ -416,7 +463,7 @@ daemon_loop() {
         PAUSED=""; FLOOR_TS=$(date +%s); DOWN_SINCE=()
         log INFO "PAUSE file removed - restarts resumed (grace period restarts now)"
       fi
-      for n in "${NAMES[@]}"; do check_one "$n"; done
+      for n in "${NAMES[@]}"; do check_one "$n"; scheduled_update "$n"; done
     fi
 
     sleep "$POLL_SECONDS" &
@@ -452,6 +499,7 @@ show_status() {
     fi
     act=${C_ACTION[$n]}; d=${C_DIR[$n]}
     [ "${C_PULL[$n]}" = yes ] && act+=" +pull"
+    [ -n "${C_UPDATE_AT[$n]:-}" ] && act+=" update@${C_UPDATE_AT[$n]} ${UPDATE_TZ:-local}"
     printf '%-24s %-14s %-12s %s%s\n' "$n" "$state" "$ports" "$act" "${d:+ ($d)}"
   done
   [ ${#NAMES[@]} -eq 0 ] && echo "(no containers configured)"

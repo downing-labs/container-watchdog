@@ -292,6 +292,59 @@ sleep 2; stop_daemon
 grep -q 'app was UPDATED' "$FAKE_DIR/webhook.log" && ok "sent via NOTIFY_WEBHOOK" || bad "no message"
 ! grep -q 'Dockhand' "$FAKE_DIR/webhook.log" && ok "no Dockhand note" || bad "Dockhand note on other container"
 
+hm() { TZ="${1:-}" date -d "${2:-now}" +%H:%M; }
+up_conf() { echo "$CONF_BASE
+docker-proxy running compose-up dir=@T@/compose pull=yes update_at=$1"; }
+
+echo "25. update_at reached, new image: updated once, one message, no Dockhand note"
+new_env "$(up_conf "$(date +%H:%M)")"
+mk docker-proxy running; touch "$FAKE_DIR/PULL_NEWIMAGE"
+start_daemon; wait_log 'updated by the scheduled update' 12 && ok "scheduled update ran" || bad "did not run"
+sleep 4; stop_daemon
+[ "$(grep -c ' up -d' "$FAKE_DIR/actions.log")" = 1 ] && ok "ran only once" || bad "up count wrong"
+[ "$(wc -l < "$FAKE_DIR/webhook.log")" = 1 ] && grep -q 'was UPDATED' "$FAKE_DIR/webhook.log" && ok "one update message" || bad "message"
+! grep -q 'Dockhand' "$FAKE_DIR/webhook.log" && ok "no cut-off note" || bad "cut-off note present"
+
+echo "26. update_at reached, nothing new: silent"
+new_env "$(up_conf "$(date +%H:%M)")"
+mk docker-proxy running
+start_daemon; sleep 5; stop_daemon
+grep -q ' pull' "$FAKE_DIR/actions.log" && ok "checked for an update" || bad "never pulled"
+[ -z "$(logbody)" ] && ok "log silent" || { bad "log not silent"; logbody; }
+[ ! -f "$FAKE_DIR/webhook.log" ] && ok "no message" || bad "message sent"
+
+echo "27. outside the window: nothing happens"
+new_env "$(up_conf "$(date -d '+2 hours' +%H:%M)")"
+mk docker-proxy running
+start_daemon; sleep 4; stop_daemon
+[ ! -s "$FAKE_DIR/actions.log" ] && ok "no action" || bad "acted early"
+
+echo "28. scheduled pull fails: warned, container left alone"
+new_env "$(up_conf "$(date +%H:%M)")"
+mk docker-proxy running; touch "$FAKE_DIR/PULL_FAILS"
+start_daemon; wait_log 'container left as it is' 12 && ok "failure logged" || bad "not logged"
+stop_daemon
+! grep -q ' up -d' "$FAKE_DIR/actions.log" && ok "no up -d" || bad "ran up -d"
+
+echo "29. UPDATE_TZ is honoured"
+new_env "UPDATE_TZ=Asia/Tokyo
+$(up_conf "$(hm Asia/Tokyo)")"
+mk docker-proxy running; touch "$FAKE_DIR/PULL_NEWIMAGE"
+start_daemon; wait_log 'updated by the scheduled update' 12 && ok "ran at Tokyo time" || bad "did not run"
+stop_daemon
+
+echo "30. bad UPDATE_TZ / bad update_at are reported"
+new_env "UPDATE_TZ=Mars/Base
+$(up_conf "$(date +%H:%M)")"
+mk docker-proxy running
+start_daemon; sleep 4; stop_daemon
+grep -q 'unknown time zone' "$CW_DIR/watchdog.log" && [ ! -s "$FAKE_DIR/actions.log" ] && ok "bad zone: reported, no scheduled update" || bad "bad zone"
+grep -q 'watching docker-proxy' "$CW_DIR/watchdog.log" && ok "container still watched" || bad "dropped"
+new_env "$(up_conf 25:00)"
+mk docker-proxy running
+start_daemon; sleep 2; stop_daemon
+grep -q 'update_at must be HH:MM' "$CW_DIR/watchdog.log" && ok "bad time rejected" || bad "accepted"
+
 echo
 echo "RESULT: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
