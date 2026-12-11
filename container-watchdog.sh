@@ -15,9 +15,10 @@
 # Logging policy: NOTHING is written while everything is fine. A line is written only
 # when a poll fails/needs a retry, a container is found down and acted on, an action
 # fails, or a container is HARD DOWN (we gave up). Daemon start/stop, PAUSE changes and
-# config problems are logged too. The webhook fires only for HARD DOWN.
+# config problems are logged too. The webhook fires only for HARD DOWN, and when a
+# recovery brought the container back on a different image (it was updated).
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 export LC_ALL=C
 
 DIR="${CW_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
@@ -68,6 +69,7 @@ set_defaults() {
   MAX_RESTARTS=3
   RESTART_WINDOW=3600
   NOTIFY_WEBHOOK=""
+  UPDATE_WEBHOOK=""
   LOG_MAX_KB=1024
   LOG_KEEP=3
 }
@@ -98,6 +100,7 @@ load_config() {
           if [[ $val =~ ^[0-9]+$ ]] && [ "$val" -ge 1 ]; then printf -v "$key" '%s' "$val"
           else CONFIG_ERR+="line $lineno: $key must be a positive integer; "; fi ;;
         NOTIFY_WEBHOOK) NOTIFY_WEBHOOK=$val ;;
+        UPDATE_WEBHOOK) UPDATE_WEBHOOK=$val ;;
         *) CONFIG_ERR+="line $lineno: unknown setting $key; " ;;
       esac
       continue
@@ -198,6 +201,10 @@ image_ids() {   # sorted image IDs of every image the compose folder uses (empty
   printf '%s' "$ids"
 }
 
+container_image() {   # image ID the container was created from (empty if unknown)
+  timeout 20 docker container inspect -f '{{.Image}}' "$1" 2>/dev/null
+}
+
 pull_images() {   # pull before starting; NEVER fatal - getting the service back matters more
   local n=$1 before after out rc
   local -a cmd
@@ -257,16 +264,25 @@ json_escape() {
   printf '%s' "$s"
 }
 
-notify() {   # notify MESSAGE ; rc 0 sent (or no webhook), 1 failed
-  [ -n "$NOTIFY_WEBHOOK" ] || return 0
-  local msg payload
+notify() {   # notify MESSAGE [URL] ; rc 0 sent (or no webhook), 1 failed
+  local url=${2:-$NOTIFY_WEBHOOK} msg payload
+  [ -n "$url" ] || return 0
   msg=$(json_escape "${1:0:1800}")
   payload="{\"content\":\"$msg\"}"
-  if timeout 20 curl -fsS -m 15 -H 'Content-Type: application/json' -d "$payload" "$NOTIFY_WEBHOOK" >/dev/null 2>&1; then
+  if timeout 20 curl -fsS -m 15 -H 'Content-Type: application/json' -d "$payload" "$url" >/dev/null 2>&1; then
     return 0
   fi
   log WARN "webhook notification failed to send"
   return 1
+}
+
+notify_updated() {   # notify_updated NAME  (goes to UPDATE_WEBHOOK, else NOTIFY_WEBHOOK)
+  local msg="[container-watchdog] $HOSTLABEL: $1 was UPDATED and is running again."
+  if [ "$1" = docker-proxy ]; then
+    msg+=$'\n'"Dockhand's run on this host was cut off. Run a manual update for anything else pending, or wait for tonight's run."
+  fi
+  log INFO "$1: came back on a different image (updated)"
+  notify "$msg" "${UPDATE_WEBHOOK:-$NOTIFY_WEBHOOK}"
 }
 
 hard_down() {   # hard_down NAME WHY
@@ -276,7 +292,7 @@ hard_down() {   # hard_down NAME WHY
 }
 
 act_on() {   # act_on NAME REASON DOWN_FOR_SECONDS MISSING(0/1)
-  local n=$1 reason=$2 downfor=$3 missing=$4 now ts kept="" cnt
+  local n=$1 reason=$2 downfor=$3 missing=$4 now ts kept="" cnt old new
   now=$(date +%s)
   for ts in ${ATTEMPTS[$n]:-}; do
     [ $((now - ts)) -lt "$RESTART_WINDOW" ] && kept+="$ts "
@@ -296,10 +312,13 @@ act_on() {   # act_on NAME REASON DOWN_FOR_SECONDS MISSING(0/1)
 
   log WARN "$n: DOWN ($reason) for ${downfor}s - running action ${C_ACTION[$n]} (attempt $((cnt + 1))/$MAX_RESTARTS)"
   ATTEMPTS[$n]+="$now "
+  old=$(container_image "$n")
   if run_action "$n"; then
     if verify_up "$n"; then
       log INFO "$n: RECOVERED via ${C_ACTION[$n]}"
       unset "DOWN_SINCE[$n]"
+      new=$(container_image "$n")
+      if [ -n "$old" ] && [ -n "$new" ] && [ "$old" != "$new" ]; then notify_updated "$n"; fi
       return
     fi
     log ERROR "$n: action ${C_ACTION[$n]} completed but the container is still not healthy: ${ACT_OUT//$'\n'/ }" 
@@ -415,7 +434,7 @@ show_status() {
   echo "config : $CONF"
   echo "log    : $LOG"
   if command -v systemctl >/dev/null 2>&1; then echo "service: $(systemctl is-active container-watchdog 2>/dev/null || true)"; fi
-  echo "poll ${POLL_SECONDS}s | grace ${GRACE_SECONDS}s | max ${MAX_RESTARTS} restarts per $((RESTART_WINDOW / 60)) min | webhook: $([ -n "$NOTIFY_WEBHOOK" ] && echo set || echo not set)"
+  echo "poll ${POLL_SECONDS}s | grace ${GRACE_SECONDS}s | max ${MAX_RESTARTS} restarts per $((RESTART_WINDOW / 60)) min | webhook: $([ -n "$NOTIFY_WEBHOOK" ] && echo set || echo not set) | update webhook: $([ -n "$UPDATE_WEBHOOK" ] && echo set || echo same)"
   [ -f "$PAUSE_FILE" ] && echo "*** PAUSED: $PAUSE_FILE exists, no restarts will happen ***"
   [ -n "$CONFIG_ERR" ] && echo "*** CONFIG PROBLEMS: $CONFIG_ERR ***"
   echo

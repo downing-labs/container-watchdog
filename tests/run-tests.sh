@@ -272,6 +272,26 @@ bash "$HERE/../install.sh" >"$T/ob.txt" 2>&1
 ! grep -q '^docker-proxy ' "$CW_INSTALL_DIR/watchdog.conf" && grep -q '^#docker-proxy ' "$CW_INSTALL_DIR/watchdog.conf" && ok "container found but folder unknown: line stays commented" || bad "enabled a line with a bad folder"
 grep -q 'could not be determined' "$T/ob.txt" && ok "tells the user to set dir= themselves" || bad "no explanation printed"
 unset CW_INSTALL_DIR FAKE_SYSTEMCTL_LOG
+echo "23. recovery on a NEW image: one update message, to UPDATE_WEBHOOK"
+new_env "$CONF_BASE
+UPDATE_WEBHOOK=http://example.invalid/updates
+docker-proxy running compose-up dir=@T@/compose pull=yes"
+mk docker-proxy exited "2026-11-17T00:00:00Z"; echo "sha256:bbb" > "$FAKE_DIR/image_id"
+start_daemon; wait_log 'different image' 14 && ok "update detected (image pulled earlier by someone else)" || bad "update not detected"
+sleep 3; stop_daemon
+w=$(wc -l < "$FAKE_DIR/webhook.log" 2>/dev/null || echo 0); [ "$w" -eq 1 ] && ok "exactly one message" || bad "messages=$w"
+grep -q 'docker-proxy was UPDATED' "$FAKE_DIR/webhook.log" && ok "message names the container" || bad "message text"
+grep -q 'Dockhand' "$FAKE_DIR/webhook.log" && ok "docker-proxy message mentions Dockhand" || bad "no Dockhand note"
+
+echo "24. recovery on a new image, other container, no UPDATE_WEBHOOK: falls back, no Dockhand note"
+new_env "$CONF_BASE
+app running compose-up dir=@T@/compose"
+mk app exited "2026-11-17T00:00:00Z"; echo "sha256:bbb" > "$FAKE_DIR/image_id"
+start_daemon; wait_log 'different image' 14 && ok "update detected" || bad "update not detected"
+sleep 2; stop_daemon
+grep -q 'app was UPDATED' "$FAKE_DIR/webhook.log" && ok "sent via NOTIFY_WEBHOOK" || bad "no message"
+! grep -q 'Dockhand' "$FAKE_DIR/webhook.log" && ok "no Dockhand note" || bad "Dockhand note on other container"
+
 echo
 echo "RESULT: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

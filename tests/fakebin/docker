@@ -8,6 +8,7 @@ case "$1" in
   container)   # docker container inspect -f FMT NAME
     name="${@: -1}"
     [ -d "$S/$name" ] || { echo "Error response from daemon: No such container: $name" >&2; exit 1; }
+    if [ "$4" = '{{.Image}}' ]; then cat "$S/$name/image" 2>/dev/null || echo "sha256:aaa"; exit 0; fi
     echo "$(cat "$S/$name/status")|$(cat "$S/$name/finished")|$(cat "$S/$name/portcfg")" ;;
   ps)       # docker ps -a --format '{{.Names}}'
     for d in "$S"/*/; do [ -d "$d" ] && basename "$d"; done ;;
@@ -35,7 +36,7 @@ case "$1" in
     esac
     echo "compose $* (cwd=$PWD)" >> "$S/actions.log"
     [ -f "$S/START_FAILS" ] && { echo "compose up failed" >&2; exit 1; }
-    for d in "$S"/*/; do n=$(basename "$d"); echo running > "$d/status"; [ -s "$d/portcfg" ] && [ "$(cat "$d/portcfg")" != 0 ] && echo "8080/tcp -> 0.0.0.0:8080" > "$d/ports"; done
+    for d in "$S"/*/; do n=$(basename "$d"); echo running > "$d/status"; cat "$S/image_id" > "$d/image" 2>/dev/null; [ -s "$d/portcfg" ] && [ "$(cat "$d/portcfg")" != 0 ] && echo "8080/tcp -> 0.0.0.0:8080" > "$d/ports"; done
     echo "done" ;;
   *) echo "fake docker: unsupported $*" >&2; exit 1 ;;
 esac

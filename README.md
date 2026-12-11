@@ -31,6 +31,7 @@ That is all this does, and it turns out to be useful for more than proxies.
 - Brings it back with `docker start`, `docker compose up -d`, or `docker compose up -d --force-recreate`.
 - Optionally **pulls the newest image first** (`pull=yes`), so a recovery also updates the container. A failed pull is logged and never blocks the restart.
 - Limits itself: after `MAX_RESTARTS` attempts inside `RESTART_WINDOW` it stops, logs **HARD DOWN**, and fires one webhook message. It resumes watching once the container is running again.
+- Tells you when a recovery brought a container back on a **different image** (it was updated). The message goes to `UPDATE_WEBHOOK`, or `NOTIFY_WEBHOOK` if that is empty.
 - Stays **quiet**: nothing is written to the log while everything is healthy. Lines appear only for poll errors, a container found down and the action taken, failures, hard down, daemon start/stop, `PAUSE` changes and config problems. A silent log means a healthy host.
 
 ## Beyond the original use case
@@ -144,7 +145,7 @@ If `docker compose` isn't available to root (for example the compose plugin is i
 bash tests/run-tests.sh
 ```
 
-83 checks against a fake `docker`, `curl` and `systemctl`. No root and no real containers are needed. They cover healthy silence, grace handling, hard down with a single webhook, Docker being unreachable, `PAUSE`, port loss, missing containers, config errors, `--status`, the pull option, an empty config, the compose-plugin fallback, and the installer (fresh install, re-run, folder detection, `--set-webhook`, uninstall, purge).
+90 checks against a fake `docker`, `curl` and `systemctl`. No root and no real containers are needed. They cover healthy silence, grace handling, hard down with a single webhook, Docker being unreachable, `PAUSE`, port loss, missing containers, config errors, `--status`, the pull option, an empty config, the compose-plugin fallback, and the installer (fresh install, re-run, folder detection, `--set-webhook`, uninstall, purge).
 
 ## License
 
